@@ -1,15 +1,23 @@
 """
-PixelVault core — config, storage, image processing and the SQLite index.
+PixelVault core — config, storage, processing and the SQLite index.
 Shared by the public API (main.py) and the admin panel (admin.py).
+
+Two kinds of stored objects:
+  image → optimized: stored as thumb / medium / large JPEGs, original discarded
+  file  → any data (pdf, video, zip, json, …): stored byte-for-byte as uploaded
 """
 
 import io
 import os
+import re
 import uuid
+import shutil
 import sqlite3
 import hashlib
+import mimetypes
 import threading
 import warnings
+import unicodedata
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
@@ -20,24 +28,31 @@ from PIL import Image, ImageOps
 
 load_dotenv()
 
-VERSION = "2.1"
+VERSION = "3.0"
 
 # ── Storage layout ─────────────────────────────────────────────────────────────
-# storage/{thumb,medium,large}/{image_id}.jpg
-# meta/{meta_id}.json        → metadata (source of truth)
-# meta/index.db              → SQLite index over the metadata (listing, search, stats)
+# storage/{thumb,medium,large}/{image_id}.jpg   → optimized images
+# storage/files/{id[:2]}/{file_id}              → any file, stored as uploaded
+# storage/previews/{file_id}.jpg                → small preview for image files
+# meta/{meta_id}.json                           → metadata (source of truth)
+# meta/index.db                                 → SQLite index (listing, search, stats)
 
 STORAGE = Path(os.getenv("STORAGE_DIR", "storage"))
 META_DIR = Path(os.getenv("META_DIR", "meta"))
+FILES_DIR = STORAGE / "files"
+PREVIEW_DIR = STORAGE / "previews"
 
 VARIANTS = {
     "thumb":  {"max_px": 150,  "quality": 40},
     "medium": {"max_px": 720,  "quality": 72},
     "large":  {"max_px": 1080, "quality": 85},
 }
+PREVIEW_PX = 320
 
-MAX_UPLOAD_MB = float(os.getenv("MAX_UPLOAD_MB", "25"))
+MAX_UPLOAD_MB = float(os.getenv("MAX_UPLOAD_MB", "25"))        # optimized images
 MAX_UPLOAD_BYTES = int(MAX_UPLOAD_MB * 1024 * 1024)
+MAX_FILE_MB = float(os.getenv("MAX_FILE_MB", "1024"))          # any other file
+MAX_FILE_BYTES = int(MAX_FILE_MB * 1024 * 1024)
 MAX_IMAGE_PIXELS = int(os.getenv("MAX_IMAGE_PIXELS", "60000000"))  # 60 MP
 
 # Anything above MAX_IMAGE_PIXELS is rejected instead of just warned about
@@ -45,10 +60,14 @@ Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 warnings.simplefilter("error", Image.DecompressionBombWarning)
 
 META_DIR.mkdir(parents=True, exist_ok=True)
+FILES_DIR.mkdir(parents=True, exist_ok=True)
+PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
 for _v in VARIANTS:
     (STORAGE / _v).mkdir(parents=True, exist_ok=True)
 
 STARTED_AT = datetime.now(timezone.utc)
+
+CATEGORIES = ["image", "video", "audio", "document", "text", "archive", "other"]
 
 
 # ── Validation ─────────────────────────────────────────────────────────────────
@@ -68,12 +87,71 @@ def clean_user_id(user_id: str) -> str:
     return user_id
 
 
+def clean_filename(name: str | None) -> str:
+    """Keep the original name for display/download; never used as a disk path."""
+    name = unicodedata.normalize("NFC", (name or "").replace("\\", "/").split("/")[-1])
+    name = re.sub(r"[\x00-\x1f\x7f]", "", name).strip().strip(".")
+    if len(name) > 200:
+        stem, dot, ext = name.rpartition(".")
+        name = (stem[: 200 - len(ext) - 1] + "." + ext) if dot and len(ext) <= 16 else name[:200]
+    return name or "file"
+
+
+def guess_content_type(filename: str, declared: str | None) -> str:
+    declared = (declared or "").split(";")[0].strip().lower()
+    if declared and declared not in ("application/octet-stream", "binary/octet-stream"):
+        return declared
+    guessed, _ = mimetypes.guess_type(filename)
+    return guessed or "application/octet-stream"
+
+
+_DOC_TYPES = (
+    "application/pdf", "application/msword", "application/rtf", "application/epub+zip",
+    "application/vnd.ms-excel", "application/vnd.ms-powerpoint",
+    "application/vnd.openxmlformats-officedocument", "application/vnd.oasis.opendocument",
+)
+_TEXT_TYPES = (
+    "application/json", "application/xml", "application/javascript", "application/x-yaml",
+    "application/yaml", "application/toml", "application/sql", "application/x-sh",
+    "application/x-python", "application/ld+json", "application/geo+json",
+)
+_ARCHIVE_TYPES = (
+    "application/zip", "application/gzip", "application/x-gzip", "application/x-tar",
+    "application/x-7z-compressed", "application/vnd.rar", "application/x-rar-compressed",
+    "application/x-bzip2", "application/x-xz", "application/zstd", "application/java-archive",
+    "application/vnd.android.package-archive", "application/x-apple-diskimage",
+)
+_TEXT_EXT = {
+    "txt", "md", "csv", "tsv", "json", "jsonl", "xml", "yaml", "yml", "toml", "ini", "cfg", "conf",
+    "log", "py", "js", "ts", "tsx", "jsx", "kt", "java", "go", "rs", "c", "h", "cpp", "sh", "sql",
+    "html", "css", "env", "properties", "gradle", "swift", "rb", "php", "dart", "lua", "r",
+}
+
+
+def categorize(content_type: str, filename: str) -> str:
+    ct = content_type.lower()
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    if ct.startswith("image/"):
+        return "image"
+    if ct.startswith("video/"):
+        return "video"
+    if ct.startswith("audio/"):
+        return "audio"
+    if ct.startswith(_DOC_TYPES):
+        return "document"
+    if ct.startswith("text/") or ct in _TEXT_TYPES or ct.endswith(("+json", "+xml")) or ext in _TEXT_EXT:
+        return "text"
+    if ct in _ARCHIVE_TYPES:
+        return "archive"
+    return "other"
+
+
 async def read_capped(file) -> bytes:
     buf = bytearray()
     while chunk := await file.read(1024 * 1024):
         buf += chunk
         if len(buf) > MAX_UPLOAD_BYTES:
-            raise HTTPException(413, f"File too large (max {MAX_UPLOAD_MB:g} MB)")
+            raise HTTPException(413, f"Image too large to optimize (max {MAX_UPLOAD_MB:g} MB)")
     return bytes(buf)
 
 
@@ -103,8 +181,12 @@ def _atomic_write(path: Path, data: bytes) -> None:
     os.replace(tmp, path)
 
 
-def process_upload(raw: bytes, user_id: str) -> dict:
-    """Compress → store 3 variants → write metadata → index. Blocking; run in a threadpool."""
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def process_upload(raw: bytes, user_id: str, filename: str | None = None) -> dict:
+    """Optimized image: compress → store 3 variants → metadata → index. Blocking."""
     if not raw:
         raise HTTPException(400, "Empty file")
     try:
@@ -121,7 +203,6 @@ def process_upload(raw: bytes, user_id: str) -> dict:
 
     image_id = str(uuid.uuid4())
     meta_id = str(uuid.uuid4())
-    uploaded_at = datetime.now(timezone.utc).isoformat()
 
     variants_meta = {}
     for name, cfg in VARIANTS.items():
@@ -132,13 +213,93 @@ def process_upload(raw: bytes, user_id: str) -> dict:
     meta = {
         "meta_id":      meta_id,
         "image_id":     image_id,
+        "kind":         "image",
         "user_id":      user_id,
         "checksum":     hashlib.md5(raw).hexdigest(),
         "original_res": f"{orig_w}x{orig_h}",
         "original_kb":  round(len(raw) / 1024, 1),
-        "uploaded_at":  uploaded_at,
+        "uploaded_at":  _now(),
         "variants":     variants_meta,
     }
+    if filename:
+        meta["filename"] = clean_filename(filename)
+    _atomic_write(META_DIR / f"{meta_id}.json", orjson.dumps(meta))
+    index.add(meta)
+    return meta
+
+
+# ── Generic file storage ───────────────────────────────────────────────────────
+
+def file_path(file_id: str) -> Path:
+    return FILES_DIR / file_id[:2] / file_id
+
+
+def preview_path(object_id: str) -> Path:
+    return PREVIEW_DIR / f"{object_id}.jpg"
+
+
+def _make_preview(src: Path, dest: Path):
+    """Small JPEG preview for raster image files. Returns (w, h) or None."""
+    try:
+        with Image.open(src) as img:
+            img.load()
+            img = ImageOps.exif_transpose(img)
+            size = img.size
+            _atomic_write(dest, compress_variant(_flatten(img), PREVIEW_PX, 70))
+            return size
+    except Exception:
+        return None
+
+
+def store_file(src, filename: str | None, content_type: str | None, user_id: str) -> dict:
+    """
+    Store any file byte-for-byte. `src` is a binary file object (read synchronously).
+    Hashes while copying, enforces MAX_FILE_MB, writes atomically. Blocking.
+    """
+    filename = clean_filename(filename)
+    content_type = guess_content_type(filename, content_type)
+    category = categorize(content_type, filename)
+
+    file_id = str(uuid.uuid4())
+    meta_id = str(uuid.uuid4())
+    dest = file_path(file_id)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+
+    md5, size = hashlib.md5(), 0
+    try:
+        with open(part, "wb") as out:
+            while chunk := src.read(1024 * 1024):
+                size += len(chunk)
+                if size > MAX_FILE_BYTES:
+                    raise HTTPException(413, f"File too large (max {MAX_FILE_MB:g} MB)")
+                md5.update(chunk)
+                out.write(chunk)
+        if size == 0:
+            raise HTTPException(400, "Empty file")
+        os.replace(part, dest)
+    finally:
+        part.unlink(missing_ok=True)
+
+    meta = {
+        "meta_id":      meta_id,
+        "file_id":      file_id,
+        "kind":         "file",
+        "user_id":      user_id,
+        "filename":     filename,
+        "content_type": content_type,
+        "category":     category,
+        "size_bytes":   size,
+        "size_kb":      round(size / 1024, 1),
+        "checksum":     md5.hexdigest(),
+        "uploaded_at":  _now(),
+        "has_preview":  False,
+    }
+    if category == "image" and content_type != "image/svg+xml":
+        dims = _make_preview(dest, preview_path(file_id))
+        if dims:
+            meta.update(has_preview=True, original_res=f"{dims[0]}x{dims[1]}")
+
     _atomic_write(META_DIR / f"{meta_id}.json", orjson.dumps(meta))
     index.add(meta)
     return meta
@@ -151,33 +312,53 @@ def read_meta(meta_id: str) -> dict:
     return orjson.loads(path.read_bytes())
 
 
-def delete_image(image_id: str) -> list[str]:
-    """Delete all variants + metadata. Returns removed variants; raises 404 if nothing existed."""
-    image_id = parse_id(image_id, "image_id")
-    deleted = []
+def delete_object(object_id: str) -> list[str]:
+    """Delete an image (all variants) or a file, plus its metadata.
+    Returns what was removed; raises 404 if nothing existed."""
+    object_id = parse_id(object_id, "id")
+    removed = []
     for variant in VARIANTS:
-        path = STORAGE / variant / f"{image_id}.jpg"
+        path = STORAGE / variant / f"{object_id}.jpg"
         if path.exists():
             path.unlink()
-            deleted.append(variant)
+            removed.append(variant)
+    fp = file_path(object_id)
+    if fp.exists():
+        fp.unlink()
+        removed.append("file")
+    pp = preview_path(object_id)
+    if pp.exists():
+        pp.unlink()
 
-    row = index.remove(image_id)
+    row = index.remove(object_id)
     if row:
         (META_DIR / f"{row['meta_id']}.json").unlink(missing_ok=True)
 
-    if not deleted and not row:
-        raise HTTPException(404, f"No files found for image_id: {image_id}")
-    return deleted
+    if not removed and not row:
+        raise HTTPException(404, f"Nothing found for id: {object_id}")
+    return removed
+
+
+delete_image = delete_object   # backwards-compatible name
+
+
+def disk_usage() -> dict:
+    try:
+        u = shutil.disk_usage(STORAGE)
+        return {"total_gb": round(u.total / 1e9, 1), "free_gb": round(u.free / 1e9, 1)}
+    except OSError:
+        return {}
 
 
 # ── SQLite index ───────────────────────────────────────────────────────────────
 
-class ImageIndex:
+class ObjectIndex:
     SORTS = {
         "newest":   "uploaded_at DESC",
         "oldest":   "uploaded_at ASC",
-        "largest":  "original_kb DESC",
-        "smallest": "original_kb ASC",
+        "largest":  "size_kb DESC",
+        "smallest": "size_kb ASC",
+        "name":     "COALESCE(filename, id) COLLATE NOCASE ASC",
     }
 
     def __init__(self, db_path: Path):
@@ -186,22 +367,30 @@ class ImageIndex:
         c = self._conn()
         c.executescript("""
             PRAGMA journal_mode=WAL;
-            CREATE TABLE IF NOT EXISTS images (
-                image_id    TEXT PRIMARY KEY,
-                meta_id     TEXT UNIQUE NOT NULL,
-                user_id     TEXT NOT NULL,
-                checksum    TEXT,
-                width       INTEGER,
-                height      INTEGER,
-                original_kb REAL,
-                thumb_kb    REAL,
-                medium_kb   REAL,
-                large_kb    REAL,
-                uploaded_at TEXT NOT NULL
+            DROP TABLE IF EXISTS images;            -- v2 image-only index; rebuilt from meta/*.json
+            CREATE TABLE IF NOT EXISTS objects (
+                id           TEXT PRIMARY KEY,
+                meta_id      TEXT UNIQUE NOT NULL,
+                kind         TEXT NOT NULL,          -- image | file
+                user_id      TEXT NOT NULL,
+                filename     TEXT,
+                content_type TEXT,
+                category     TEXT NOT NULL,
+                checksum     TEXT,
+                width        INTEGER,
+                height       INTEGER,
+                size_kb      REAL,                   -- original upload size
+                stored_kb    REAL,                   -- what sits on disk
+                thumb_kb     REAL,
+                medium_kb    REAL,
+                large_kb     REAL,
+                has_preview  INTEGER DEFAULT 0,
+                uploaded_at  TEXT NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS ix_uploaded ON images(uploaded_at);
-            CREATE INDEX IF NOT EXISTS ix_user     ON images(user_id);
-            CREATE INDEX IF NOT EXISTS ix_checksum ON images(checksum);
+            CREATE INDEX IF NOT EXISTS ix_obj_uploaded ON objects(uploaded_at);
+            CREATE INDEX IF NOT EXISTS ix_obj_user     ON objects(user_id);
+            CREATE INDEX IF NOT EXISTS ix_obj_kind     ON objects(kind, category);
+            CREATE INDEX IF NOT EXISTS ix_obj_checksum ON objects(checksum);
         """)
 
     def _conn(self) -> sqlite3.Connection:
@@ -214,31 +403,37 @@ class ImageIndex:
 
     # write
     def add(self, meta: dict) -> None:
-        w, _, h = meta.get("original_res", "0x0").partition("x")
-        v = meta.get("variants", {})
-        with self._conn() as c:
-            c.execute(
-                "INSERT OR REPLACE INTO images VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    meta["image_id"], meta["meta_id"], meta["user_id"], meta.get("checksum"),
-                    int(w or 0), int(h or 0), meta.get("original_kb", 0),
-                    v.get("thumb", {}).get("size_kb", 0),
-                    v.get("medium", {}).get("size_kb", 0),
-                    v.get("large", {}).get("size_kb", 0),
-                    meta["uploaded_at"],
-                ),
+        kind = meta.get("kind") or ("file" if "file_id" in meta else "image")
+        w, _, h = (meta.get("original_res") or "x").partition("x")
+        if kind == "image":
+            v = meta.get("variants", {})
+            vk = [v.get(n, {}).get("size_kb", 0) for n in ("thumb", "medium", "large")]
+            row = (
+                meta["image_id"], meta["meta_id"], "image", meta["user_id"], meta.get("filename"),
+                "image/jpeg", "image", meta.get("checksum"), int(w or 0), int(h or 0),
+                meta.get("original_kb", 0), round(sum(vk), 1), *vk, 1, meta["uploaded_at"],
             )
-
-    def remove(self, image_id: str):
+        else:
+            row = (
+                meta["file_id"], meta["meta_id"], "file", meta["user_id"], meta.get("filename"),
+                meta.get("content_type"), meta.get("category", "other"), meta.get("checksum"),
+                int(w) if w else None, int(h) if h else None,
+                meta.get("size_kb", 0), meta.get("size_kb", 0), None, None, None,
+                1 if meta.get("has_preview") else 0, meta["uploaded_at"],
+            )
         with self._conn() as c:
-            row = c.execute("SELECT * FROM images WHERE image_id=?", (image_id,)).fetchone()
+            c.execute("INSERT OR REPLACE INTO objects VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
+
+    def remove(self, object_id: str):
+        with self._conn() as c:
+            row = c.execute("SELECT * FROM objects WHERE id=?", (object_id,)).fetchone()
             if row:
-                c.execute("DELETE FROM images WHERE image_id=?", (image_id,))
+                c.execute("DELETE FROM objects WHERE id=?", (object_id,))
         return dict(row) if row else None
 
     def backfill(self, meta_dir: Path) -> int:
         """Index any metadata JSON that isn't in the DB yet (first run / upgrades)."""
-        known = {r[0] for r in self._conn().execute("SELECT meta_id FROM images")}
+        known = {r[0] for r in self._conn().execute("SELECT meta_id FROM objects")}
         added = 0
         for mf in meta_dir.glob("*.json"):
             if mf.stem in known:
@@ -246,86 +441,120 @@ class ImageIndex:
             try:
                 self.add(orjson.loads(mf.read_bytes()))
                 added += 1
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"[pixelvault] skipped {mf.name}: {e}")
         return added
 
     # read
     @staticmethod
     def to_api(row) -> dict:
         r = dict(row)
-        return {
-            "image_id":     r["image_id"],
+        out = {
+            "id":           r["id"],
+            "kind":         r["kind"],
             "meta_id":      r["meta_id"],
             "user_id":      r["user_id"],
+            "filename":     r["filename"],
+            "content_type": r["content_type"],
+            "category":     r["category"],
             "checksum":     r["checksum"],
             "width":        r["width"],
             "height":       r["height"],
-            "original_res": f"{r['width']}x{r['height']}",
-            "original_kb":  r["original_kb"],
+            "original_res": f"{r['width']}x{r['height']}" if r["width"] else None,
+            "size_kb":      r["size_kb"],
+            "stored_kb":    r["stored_kb"],
+            "has_preview":  bool(r["has_preview"]),
             "uploaded_at":  r["uploaded_at"],
-            "variants": {name: {"size_kb": r[f"{name}_kb"]} for name in VARIANTS},
         }
+        if r["kind"] == "image":
+            out["image_id"] = r["id"]
+            out["original_kb"] = r["size_kb"]
+            out["variants"] = {name: {"size_kb": r[f"{name}_kb"]} for name in VARIANTS}
+            out["url"] = f"/image?image_id={r['id']}&variant=large"
+        else:
+            out["file_id"] = r["id"]
+            out["url"] = f"/files/{r['id']}"
+        return out
 
-    def get(self, image_id: str):
-        row = self._conn().execute("SELECT * FROM images WHERE image_id=?", (image_id,)).fetchone()
+    def get(self, object_id: str):
+        row = self._conn().execute("SELECT * FROM objects WHERE id=?", (object_id,)).fetchone()
         return self.to_api(row) if row else None
 
-    def search(self, q="", user_id="", sort="newest", limit=24, offset=0):
+    def search(self, q="", user_id="", kind="", category="", sort="newest", limit=24, offset=0):
         where, args = [], []
         if q:
-            like = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            esc = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             where.append(
-                "(image_id LIKE ? ESCAPE '\\' OR meta_id LIKE ? ESCAPE '\\' "
-                "OR user_id LIKE ? ESCAPE '\\' OR checksum = ?)"
+                "(id LIKE ? ESCAPE '\\' OR meta_id LIKE ? ESCAPE '\\' OR user_id LIKE ? ESCAPE '\\' "
+                "OR filename LIKE ? ESCAPE '\\' OR checksum = ?)"
             )
-            args += [like, like, like, q.lower()]
+            args += [esc + "%", esc + "%", esc + "%", "%" + esc + "%", q.lower()]
         if user_id:
             where.append("user_id = ?")
             args.append(user_id)
+        if kind in ("image", "file"):
+            where.append("kind = ?")
+            args.append(kind)
+        if category in CATEGORIES:
+            where.append("category = ?")
+            args.append(category)
         clause = ("WHERE " + " AND ".join(where)) if where else ""
         order = self.SORTS.get(sort, self.SORTS["newest"])
         c = self._conn()
-        total = c.execute(f"SELECT COUNT(*) FROM images {clause}", args).fetchone()[0]
+        total = c.execute(f"SELECT COUNT(*) FROM objects {clause}", args).fetchone()[0]
         rows = c.execute(
-            f"SELECT * FROM images {clause} ORDER BY {order} LIMIT ? OFFSET ?",
+            f"SELECT * FROM objects {clause} ORDER BY {order} LIMIT ? OFFSET ?",
             args + [limit, offset],
         ).fetchall()
         return [self.to_api(r) for r in rows], total
 
     def users(self):
         rows = self._conn().execute(
-            "SELECT user_id, COUNT(*) n FROM images GROUP BY user_id ORDER BY n DESC LIMIT 500"
+            "SELECT user_id, COUNT(*) n FROM objects GROUP BY user_id ORDER BY n DESC LIMIT 500"
         ).fetchall()
         return [{"user_id": r[0], "count": r[1]} for r in rows]
 
     def totals(self) -> dict:
-        r = self._conn().execute("""
+        c = self._conn()
+        r = c.execute("""
             SELECT COUNT(*), COUNT(DISTINCT user_id),
-                   COALESCE(SUM(original_kb),0), COALESCE(SUM(thumb_kb),0),
-                   COALESCE(SUM(medium_kb),0),  COALESCE(SUM(large_kb),0)
-            FROM images
+                   COALESCE(SUM(stored_kb),0),
+                   COALESCE(SUM(CASE WHEN kind='image' THEN 1 END),0),
+                   COALESCE(SUM(CASE WHEN kind='image' THEN size_kb END),0),
+                   COALESCE(SUM(thumb_kb),0), COALESCE(SUM(medium_kb),0), COALESCE(SUM(large_kb),0)
+            FROM objects
         """).fetchone()
+        by_cat = {
+            row[0]: {"count": row[1], "stored_kb": row[2] or 0}
+            for row in c.execute(
+                "SELECT category, COUNT(*), SUM(stored_kb) FROM objects WHERE kind='file' GROUP BY category"
+            )
+        }
         return {
-            "images": r[0], "users": r[1], "original_kb": r[2],
-            "variant_kb": {"thumb": r[3], "medium": r[4], "large": r[5]},
+            "objects": r[0], "users": r[1], "stored_kb": r[2],
+            "images": r[3], "files": r[0] - r[3],
+            "images_original_kb": r[4],
+            "variant_kb": {"thumb": r[5], "medium": r[6], "large": r[7]},
+            "file_categories": by_cat,
         }
 
     def daily(self, days: int = 30):
         today = datetime.now(timezone.utc).date()
         start = today - timedelta(days=days - 1)
         rows = self._conn().execute(
-            "SELECT substr(uploaded_at,1,10) d, COUNT(*), SUM(original_kb) "
-            "FROM images WHERE uploaded_at >= ? GROUP BY d",
+            "SELECT substr(uploaded_at,1,10) d, "
+            "SUM(kind='image'), SUM(kind='file'), SUM(size_kb) "
+            "FROM objects WHERE uploaded_at >= ? GROUP BY d",
             (start.isoformat(),),
         ).fetchall()
-        by_day = {r[0]: (r[1], r[2] or 0) for r in rows}
+        by_day = {r[0]: (r[1] or 0, r[2] or 0, r[3] or 0) for r in rows}
         out = []
         for i in range(days):
             d = (start + timedelta(days=i)).isoformat()
-            n, kb = by_day.get(d, (0, 0))
-            out.append({"date": d, "count": n, "original_mb": round(kb / 1024, 2)})
+            ni, nf, kb = by_day.get(d, (0, 0, 0))
+            out.append({"date": d, "images": ni, "files": nf, "count": ni + nf,
+                        "uploaded_mb": round(kb / 1024, 2)})
         return out
 
 
-index = ImageIndex(META_DIR / "index.db")
+index = ObjectIndex(META_DIR / "index.db")

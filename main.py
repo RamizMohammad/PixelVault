@@ -1,12 +1,22 @@
 """
-PixelVault - Image Storage Server
-----------------------------------
-POST /upload          → compress + store → return metadata (save on device)
-GET  /image           → send image_id + variant → get image back
-GET  /image/meta      → send metadata_id → get metadata back
-DELETE /image/{id}    → delete image + all variants
-GET  /health          → server status
-GET  /admin           → admin panel (Google sign-in, allowed emails only)
+PixelVault - Storage Server
+---------------------------
+Images (optimized into thumb / medium / large, original discarded):
+  POST   /upload?user_id=…            → compress + store → metadata
+  GET    /image?image_id=…&variant=…  → image variant
+  DELETE /image/{image_id}            → delete image + variants
+
+Any file (pdf, video, audio, zip, json, …) stored byte-for-byte:
+  POST   /files?user_id=…             → store → metadata
+  GET    /files/{file_id}             → download (supports Range, ?download=1)
+  GET    /files/{file_id}/meta        → metadata
+  GET    /files/{file_id}/preview     → small JPEG preview (images only)
+  DELETE /files/{file_id}             → delete file
+
+Common:
+  GET    /image/meta?meta_id=…        → metadata by meta_id (images and files)
+  GET    /health                      → server status
+  GET    /admin                       → admin panel (Google sign-in, allowed emails only)
 """
 
 import os
@@ -32,6 +42,7 @@ app.add_middleware(
     allow_origins=_origins,
     allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition", "Content-Range", "Accept-Ranges", "X-File-Id"],
 )
 
 admin.install(app)
@@ -50,20 +61,19 @@ def _backfill_index():
         print(f"[pixelvault] indexed {added} existing metadata files")
 
 
-# ── POST /upload ───────────────────────────────────────────────────────────────
-# Client sends raw image
-# Server compresses → stores 3 variants → returns metadata
-# Client saves metadata locally (Room DB / IndexedDB)
-# Original image is NOT stored — only compressed variants
+IMMUTABLE = "public, max-age=31536000, immutable"
 
-@app.post("/upload", summary="Upload image → get metadata back")
+
+# ═══ Images ════════════════════════════════════════════════════════════════════
+
+@app.post("/upload", summary="Upload image → optimized variants + metadata")
 async def upload(
     file: UploadFile = File(...),
     user_id: str = Query(..., description="User ID from your auth system"),
 ):
     user_id = clean_user_id(user_id)
     raw = await read_capped(file)
-    meta = await run_in_threadpool(core.process_upload, raw, user_id)
+    meta = await run_in_threadpool(core.process_upload, raw, user_id, file.filename)
 
     # return to client — client MUST save this
     return JSONResponse({
@@ -77,8 +87,6 @@ async def upload(
         "hint": "Save meta_id and image_id locally. Use them on next requests.",
     })
 
-
-# ── GET /image ─────────────────────────────────────────────────────────────────
 
 @app.get("/image", summary="Get image by image_id + variant")
 async def get_image(
@@ -97,41 +105,131 @@ async def get_image(
         path,
         media_type="image/jpeg",
         headers={
-            "Cache-Control": "public, max-age=31536000, immutable",
+            "Cache-Control": IMMUTABLE,
+            "X-Content-Type-Options": "nosniff",
             "X-Image-Id":    image_id,
             "X-Variant":     variant,
         },
     )
 
 
-# ── GET /image/meta ────────────────────────────────────────────────────────────
-
-@app.get("/image/meta", summary="Get metadata by meta_id")
+@app.get("/image/meta", summary="Get metadata by meta_id (images and files)")
 async def get_meta(
     meta_id: str = Query(..., description="meta_id from upload response"),
 ):
     return JSONResponse(core.read_meta(meta_id))
 
 
-# ── DELETE /image/{image_id} ───────────────────────────────────────────────────
-
 @app.delete("/image/{image_id}", summary="Delete image and all its variants")
 async def delete_image(image_id: str):
-    removed = await run_in_threadpool(core.delete_image, image_id)
+    item = index.get(parse_id(image_id, "image_id"))
+    if item and item["kind"] != "image":
+        raise HTTPException(404, f"Image not found: {image_id} (use DELETE /files/{{id}} for files)")
+    removed = await run_in_threadpool(core.delete_object, image_id)
     return {"ok": True, "deleted": image_id, "variants_removed": removed}
 
 
-# ── GET /health ────────────────────────────────────────────────────────────────
+# ═══ Files (any type) ══════════════════════════════════════════════════════════
+
+# Types a browser may render inline. Everything else downloads as an attachment,
+# and nothing user-uploaded can run scripts on this origin (CSP sandbox + nosniff).
+def _inline_ok(ct: str) -> bool:
+    if ct == "image/svg+xml":
+        return False
+    return ct.startswith(("image/", "video/", "audio/")) or ct in ("application/pdf", "text/plain")
+
+
+def file_response(item: dict, download: bool = False, view: str | None = None) -> FileResponse:
+    path = core.file_path(item["id"])
+    if not path.exists():
+        raise HTTPException(404, f"File missing on disk: {item['id']}")
+    ct = item["content_type"] or "application/octet-stream"
+    headers = {
+        "Cache-Control": IMMUTABLE,
+        "X-Content-Type-Options": "nosniff",
+        "X-File-Id": item["id"],
+    }
+    if view == "text":                       # admin panel text preview
+        media, disposition = "text/plain; charset=utf-8", "inline"
+    else:
+        media = ct
+        disposition = "inline" if (_inline_ok(ct) and not download) else "attachment"
+    if not (ct == "application/pdf" and disposition == "inline"):
+        headers["Content-Security-Policy"] = "sandbox"   # PDF viewer needs to run
+    return FileResponse(
+        path, media_type=media, filename=item["filename"] or item["id"],
+        content_disposition_type=disposition, headers=headers,
+    )
+
+
+def _get_file_item(file_id: str) -> dict:
+    item = index.get(parse_id(file_id, "file_id"))
+    if not item or item["kind"] != "file":
+        raise HTTPException(404, f"File not found: {file_id}")
+    return item
+
+
+@app.post("/files", summary="Upload any file → stored as-is + metadata")
+async def upload_file(
+    file: UploadFile = File(...),
+    user_id: str = Query(..., description="User ID from your auth system"),
+):
+    user_id = clean_user_id(user_id)
+    await file.seek(0)
+    meta = await run_in_threadpool(core.store_file, file.file, file.filename, file.content_type, user_id)
+    return JSONResponse({
+        "ok": True,
+        **meta,
+        "url": f"/files/{meta['file_id']}",
+        "hint": "Save meta_id and file_id locally. Use them on next requests.",
+    })
+
+
+@app.get("/files/{file_id}", summary="Download a file (Range supported)")
+async def get_file(
+    file_id: str,
+    download: bool = Query(False, description="Force download instead of inline view"),
+    view: str | None = Query(None, include_in_schema=False),
+):
+    return file_response(_get_file_item(file_id), download=download, view=view)
+
+
+@app.get("/files/{file_id}/meta", summary="Get a file's metadata")
+async def get_file_meta(file_id: str):
+    return JSONResponse(core.read_meta(_get_file_item(file_id)["meta_id"]))
+
+
+@app.get("/files/{object_id}/preview", summary="Small JPEG preview (images and image files)")
+async def get_preview(object_id: str):
+    object_id = parse_id(object_id, "id")
+    path = core.preview_path(object_id)
+    if not path.exists():
+        path = STORAGE / "thumb" / f"{object_id}.jpg"      # optimized images
+    if not path.exists():
+        raise HTTPException(404, "No preview for this item")
+    return FileResponse(path, media_type="image/jpeg",
+                        headers={"Cache-Control": IMMUTABLE, "X-Content-Type-Options": "nosniff"})
+
+
+@app.delete("/files/{file_id}", summary="Delete a file")
+async def delete_file(file_id: str):
+    _get_file_item(file_id)
+    removed = await run_in_threadpool(core.delete_object, file_id)
+    return {"ok": True, "deleted": file_id, "removed": removed}
+
+
+# ═══ Health ════════════════════════════════════════════════════════════════════
 
 @app.get("/health")
 async def health():
     t = index.totals()
-    hot_kb = sum(t["variant_kb"].values())
     return {
         "status":         "ok",
         "version":        core.VERSION,
+        "total_objects":  t["objects"],
         "total_images":   t["images"],
-        "total_meta":     t["images"],
-        "hot_storage_mb": round(hot_kb / 1024, 2),
+        "total_files":    t["files"],
+        "total_meta":     t["objects"],
+        "hot_storage_mb": round(t["stored_kb"] / 1024, 2),
         "variants":       list(VARIANTS.keys()),
     }
