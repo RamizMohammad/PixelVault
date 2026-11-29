@@ -11,7 +11,7 @@ COPY *.py ./
 COPY static ./static
 
 # create storage dirs
-RUN mkdir -p storage/thumb storage/medium storage/large meta
+RUN mkdir -p storage/thumb storage/medium storage/large storage/files storage/previews meta
 
 # non-root user for security
 RUN useradd -m appuser && chown -R appuser:appuser /app
