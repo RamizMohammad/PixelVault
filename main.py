@@ -23,6 +23,7 @@ One route per file type — same storage as /files, but only that type is accept
 Common:
   GET    /image/meta?meta_id=…        → metadata by meta_id (images and files)
   GET    /health                      → server status
+  GET    /                            → redirects to /admin
   GET    /admin                       → admin panel (Google sign-in, allowed emails only)
 """
 
@@ -30,7 +31,7 @@ import os
 from pathlib import Path
 
 from fastapi import APIRouter, FastAPI, UploadFile, File, HTTPException, Query
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
@@ -59,6 +60,11 @@ app.mount(
     StaticFiles(directory=Path(__file__).parent / "static" / "admin"),
     name="admin-static",
 )
+
+
+@app.get("/", include_in_schema=False)
+def root():
+    return RedirectResponse("/admin")      # 307, so browsers don't cache it permanently
 
 
 @app.on_event("startup")
