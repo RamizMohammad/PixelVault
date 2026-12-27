@@ -987,6 +987,8 @@
                 ${ep('GET', '/files/{file_id}', 'Download / stream (Range)')}
                 ${ep('GET', '/files/{file_id}/meta', 'File metadata')}
                 ${ep('DELETE', '/files/{file_id}', 'Delete file')}
+                ${['audio', 'video', 'document', 'text', 'archive'].map((t) => ep('POST', `/${t}?user_id=…`, `Store ${t} file only`)
+                  + ep('GET', `/${t}/{file_id}`, `Get ${t} file (also /meta, DELETE)`)).join('')}
                 ${ep('POST', '/upload?user_id=…', 'Upload + optimize image')}
                 ${ep('GET', '/image?image_id=…&amp;variant=…', 'Image variant')}
                 ${ep('DELETE', '/image/{image_id}', 'Delete image')}

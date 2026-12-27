@@ -13,6 +13,13 @@ Any file (pdf, video, audio, zip, json, …) stored byte-for-byte:
   GET    /files/{file_id}/preview     → small JPEG preview (images only)
   DELETE /files/{file_id}             → delete file
 
+One route per file type — same storage as /files, but only that type is accepted
+({type} = audio | video | document | text | archive):
+  POST   /{type}?user_id=…            → store (415 if the file is another type)
+  GET    /{type}/{file_id}            → stream / download (Range, ?download=1)
+  GET    /{type}/{file_id}/meta       → metadata
+  DELETE /{type}/{file_id}            → delete file
+
 Common:
   GET    /image/meta?meta_id=…        → metadata by meta_id (images and files)
   GET    /health                      → server status
@@ -22,7 +29,7 @@ Common:
 import os
 from pathlib import Path
 
-from fastapi import FastAPI, UploadFile, File, HTTPException, Query
+from fastapi import APIRouter, FastAPI, UploadFile, File, HTTPException, Query
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -216,6 +223,62 @@ async def delete_file(file_id: str):
     _get_file_item(file_id)
     removed = await run_in_threadpool(core.delete_object, file_id)
     return {"ok": True, "deleted": file_id, "removed": removed}
+
+
+# ═══ Per-type routes ═══════════════════════════════════════════════════════════
+
+# Images keep their own /upload + /image routes; "other" is only served by /files.
+TYPE_ROUTES = ("audio", "video", "document", "text", "archive")
+
+
+def _type_router(category: str) -> APIRouter:
+    """/{category} routes: the /files API restricted to one category."""
+    router = APIRouter(prefix=f"/{category}", tags=[category])
+
+    def get_item(file_id: str) -> dict:
+        item = _get_file_item(file_id)
+        if item["category"] != category:
+            raise HTTPException(404, f"{category.capitalize()} file not found: {file_id}")
+        return item
+
+    @router.post("", summary=f"Upload {category} file", name=f"upload_{category}")
+    async def upload_typed(
+        file: UploadFile = File(...),
+        user_id: str = Query(..., description="User ID from your auth system"),
+    ):
+        user_id = clean_user_id(user_id)
+        await file.seek(0)
+        meta = await run_in_threadpool(
+            core.store_file, file.file, file.filename, file.content_type, user_id, category)
+        return JSONResponse({
+            "ok": True,
+            **meta,
+            "url": f"/{category}/{meta['file_id']}",
+            "hint": "Save meta_id and file_id locally. Use them on next requests.",
+        })
+
+    @router.get("/{file_id}", summary=f"Get {category} file (Range supported)", name=f"get_{category}")
+    async def get_typed(
+        file_id: str,
+        download: bool = Query(False, description="Force download instead of inline view"),
+    ):
+        return file_response(get_item(file_id), download=download)
+
+    @router.get("/{file_id}/meta", summary=f"Get {category} metadata", name=f"get_{category}_meta")
+    async def get_typed_meta(file_id: str):
+        return JSONResponse(core.read_meta(get_item(file_id)["meta_id"]))
+
+    @router.delete("/{file_id}", summary=f"Delete {category} file", name=f"delete_{category}")
+    async def delete_typed(file_id: str):
+        get_item(file_id)
+        removed = await run_in_threadpool(core.delete_object, file_id)
+        return {"ok": True, "deleted": file_id, "removed": removed}
+
+    return router
+
+
+for _category in TYPE_ROUTES:
+    app.include_router(_type_router(_category))
 
 
 # ═══ Health ════════════════════════════════════════════════════════════════════

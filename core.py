@@ -97,11 +97,39 @@ def clean_filename(name: str | None) -> str:
     return name or "file"
 
 
+# Slim Docker images have no /etc/mime.types, so register common types ourselves.
+for _ext, _type in {
+    ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4", ".aac": "audio/aac",
+    ".flac": "audio/flac", ".ogg": "audio/ogg", ".oga": "audio/ogg", ".opus": "audio/ogg",
+    ".wma": "audio/x-ms-wma", ".amr": "audio/amr", ".weba": "audio/webm",
+    ".mp4": "video/mp4", ".m4v": "video/mp4", ".webm": "video/webm", ".mkv": "video/x-matroska",
+    ".mov": "video/quicktime", ".avi": "video/x-msvideo", ".3gp": "video/3gpp",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".odt": "application/vnd.oasis.opendocument.text",
+    ".ods": "application/vnd.oasis.opendocument.spreadsheet",
+    ".odp": "application/vnd.oasis.opendocument.presentation",
+    ".rtf": "application/rtf", ".epub": "application/epub+zip",
+    ".7z": "application/x-7z-compressed", ".rar": "application/vnd.rar",
+    ".zst": "application/zstd", ".apk": "application/vnd.android.package-archive",
+}.items():
+    mimetypes.add_type(_type, _ext)
+
+
+# mimetypes reports these suffixes as an encoding, not a type.
+_ENCODING_TYPES = {
+    "gzip": "application/gzip", "bzip2": "application/x-bzip2", "xz": "application/x-xz",
+}
+
+
 def guess_content_type(filename: str, declared: str | None) -> str:
     declared = (declared or "").split(";")[0].strip().lower()
     if declared and declared not in ("application/octet-stream", "binary/octet-stream"):
         return declared
-    guessed, _ = mimetypes.guess_type(filename)
+    guessed, encoding = mimetypes.guess_type(filename)
+    if encoding in _ENCODING_TYPES:          # x.gz, data.csv.gz, x.tar.xz → archive
+        return _ENCODING_TYPES[encoding]
     return guessed or "application/octet-stream"
 
 
@@ -116,7 +144,7 @@ _TEXT_TYPES = (
     "application/x-python", "application/ld+json", "application/geo+json",
 )
 _ARCHIVE_TYPES = (
-    "application/zip", "application/gzip", "application/x-gzip", "application/x-tar",
+    "application/zip", "application/x-zip-compressed", "application/gzip", "application/x-gzip", "application/x-tar",
     "application/x-7z-compressed", "application/vnd.rar", "application/x-rar-compressed",
     "application/x-bzip2", "application/x-xz", "application/zstd", "application/java-archive",
     "application/vnd.android.package-archive", "application/x-apple-diskimage",
@@ -251,14 +279,18 @@ def _make_preview(src: Path, dest: Path):
         return None
 
 
-def store_file(src, filename: str | None, content_type: str | None, user_id: str) -> dict:
+def store_file(src, filename: str | None, content_type: str | None, user_id: str,
+               expect: str | None = None) -> dict:
     """
     Store any file byte-for-byte. `src` is a binary file object (read synchronously).
     Hashes while copying, enforces MAX_FILE_MB, writes atomically. Blocking.
+    `expect` rejects files of any other category before anything is written.
     """
     filename = clean_filename(filename)
     content_type = guess_content_type(filename, content_type)
     category = categorize(content_type, filename)
+    if expect and category != expect:
+        raise HTTPException(415, f"Expected {expect} file, got {category} ({content_type})")
 
     file_id = str(uuid.uuid4())
     meta_id = str(uuid.uuid4())
